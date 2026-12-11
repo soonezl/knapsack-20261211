@@ -1,189 +1,211 @@
 #!/usr/bin/env python3
 """0/1 Knapsack Blitz -- exact solver, Python 3.13 stdlib only.
 
-Reads one batch from <input>/<id>.in, writes one answer line per case to
-<output>/<id>.out.  Input dir defaults to /input (env MAKEFUN_INPUT_DIR
-overrides); output dir defaults to /output (env MAKEFUN_OUTPUT_DIR
-overrides).  If no .in file is found, stdin/stdout are used instead.
+Batch in, answers out. Each case: N items (weight, value) and a capacity W;
+the answer is the largest total value of a subset weighing at most W, with
+every item used at most once. No heuristics anywhere -- every method below
+is exact, and the per-case pick is driven only by which of the brief's
+four guaranteed bounds the case meets:
 
-Every answer is the EXACT optimum.  Per case the method is picked from the
-four bounds the rules guarantee:
+  (4) usable total weight <= W      -> everything fits, answer is total value
+  (3) n <= 30                       -> meet in the middle
+  (1) n * W <= 2_000_000            -> DP over capacities
+  (2) n * total value <= 2_000_000  -> DP over values
 
-  (4) total usable weight <= W            -> answer is the total value
-  (3) n <= 30                            -> meet in the middle
-  (1) n * W <= 2_000_000                -> DP over capacities
-  (2) n * total value <= 2_000_000      -> DP over values
+Anything else falls back to a sparse Pareto-frontier DP, which is correct
+for any case but can grow large; the bounds guarantee it never has to run.
 
-The dense DPs run at near-C speed: each transition is one slice
-assignment fed by a single list comprehension zipping the old slice with
-the shifted old array, so the per-cell work is one tight comprehension
-step (benchmarked ~2x faster than a nested map(max, map(add, ...)) form).
+File contract: read the batch from /input/<id>.in (or $MAKEFUN_INPUT_DIR),
+write one answer line per case to /output/<id>.out (or
+$MAKEFUN_OUTPUT_DIR). stdin/stdout is only a local-dev fallback -- in
+grading stdin is closed and stdout is not read.
 """
 
+import glob
 import os
 import sys
 from bisect import bisect_right
+from heapq import merge as _merge_sorted
 
-# --------------------------------------------------------------------------
-# exact methods
-# --------------------------------------------------------------------------
-
-
-def dp_weight(items, W):
-    """Max value with capacity W.  dp[j] = best value using weight <= j."""
-    dp = [0] * (W + 1)
-    for w, v in items:
-        # dp[w+i] = max(dp[w+i], dp[i] + v).  zip stops at the shorter side,
-        # so the shifted pairs are exactly (dp[w+i], dp[i]); dp[w:] on the
-        # left of zip is a copy, so the comprehension reads pre-transition
-        # values while the assignment happens afterwards.
-        dp[w:] = [a if a >= (y := b + v) else y for a, b in zip(dp[w:], dp)]
-    return dp[W]
+_CAP = 2_000_000
 
 
-def dp_value(items, sum_v, W):
-    """Min weight achieving each exact value; answer is the largest value
-    whose min weight fits in W."""
-    INF = 1 << 62  # > any possible total weight (n <= 20000, w <= 1e12)
-    dp = [INF] * (sum_v + 1)
-    dp[0] = 0
-    for w, v in items:
-        # dp[v+i] = min(dp[v+i], dp[i] + w); same zip trick as dp_weight.
-        dp[v:] = [a if a <= (y := b + w) else y for a, b in zip(dp[v:], dp)]
-    # Largest j with dp[j] <= W, scanned at C speed via a bool list.
-    ok = [x <= W for x in dp]
-    return sum_v - ok[::-1].index(True)
+def _relax_max(table, shift, gain):
+    """table[j] = max(table[j], table[j-shift] + gain) for j >= shift.
+
+    The slice on the left of zip is a fresh list, so the comprehension
+    reads the pre-update row while the assignment lands afterwards.
+    """
+    table[shift:] = [
+        cur if cur >= (cand := prev + gain) else cand
+        for cur, prev in zip(table[shift:], table)
+    ]
 
 
-def meet_in_middle(items, W):
-    """Exact meet in the middle for n <= 30."""
-    h = len(items) // 2
-    left, right = items[:h], items[h:]
-
-    def subsets(part):
-        subs = [(0, 0)]
-        for w, v in part:
-            subs += [(sw + w, sv + v) for sw, sv in subs if sw + w <= W]
-        return subs
-
-    right_subs = subsets(right)
-    right_subs.sort(key=lambda p: p[0])
-    rw = []
-    best = []
-    m = -1
-    for w, v in right_subs:
-        if v > m:
-            m = v
-            rw.append(w)
-            best.append(v)
-    ans = 0
-    for w, v in subsets(left):
-        i = bisect_right(rw, W - w) - 1
-        if i >= 0:
-            s = v + best[i]
-            if s > ans:
-                ans = s
-    return ans
+def _relax_min(table, shift, cost):
+    """table[j] = min(table[j], table[j-shift] + cost) for j >= shift."""
+    table[shift:] = [
+        cur if cur <= (cand := prev + cost) else cand
+        for cur, prev in zip(table[shift:], table)
+    ]
 
 
-def pareto_dp(items, W):
-    """Sparse Pareto-frontier DP.  Fallback only: correct for any case, but
-    the frontier can grow large, so it is used only when no dense DP bound
-    applies (the rules guarantee that never happens)."""
-    states = [(0, 0)]  # (weight, value), weight asc, value strictly asc
-    for w, v in items:
-        new = [(sw + w, sv + v) for sw, sv in states if sw + w <= W]
-        merged = sorted(states + new)
-        pruned = []
-        mv = -1
-        for sw, sv in merged:
-            if sv > mv:
-                mv = sv
-                pruned.append((sw, sv))
-        states = pruned
-    return states[-1][1] if states else 0
+class CaseSolver:
+    """Exact 0/1 knapsack for a single case."""
+
+    def __init__(self, items, capacity):
+        self.cap = capacity
+        kept = []
+        tw = 0
+        tv = 0
+        for w, v in items:
+            if w <= capacity and v > 0:
+                kept.append((w, v))
+                tw += w
+                tv += v
+        self.items = kept
+        self.total_weight = tw
+        self.total_value = tv
+
+    def best(self):
+        """Largest achievable total value within capacity."""
+        if not self.items:
+            return 0
+        if self.total_weight <= self.cap:
+            return self.total_value
+        n = len(self.items)
+        if n <= 30:
+            # Meet in the middle costs ~2**(n/2); a dense DP costs
+            # n * min(W, total value). Take the cheaper estimate.
+            if (1 << (n // 2 + 1)) < n * min(self.cap, self.total_value):
+                return self._split()
+        if self.cap <= self.total_value:
+            # Bound (1) must hold here: if n*W were over the cap, then
+            # n*total_value >= n*W would be too, so bound (2) would fail
+            # as well -- contradicting the brief's guarantee (and when
+            # n <= 30 the lost MITM estimate above already bounds n*W).
+            return self._by_capacity()
+        if n * self.total_value <= _CAP:
+            return self._by_value()
+        if n * self.cap <= _CAP:
+            return self._by_capacity()
+        return self._frontier()
+
+    def _by_capacity(self):
+        """DP over capacities: table[j] = best value with weight <= j."""
+        cap = self.cap
+        table = [0] * (cap + 1)
+        for w, v in self.items:
+            _relax_max(table, w, v)
+        return table[cap]
+
+    def _by_value(self):
+        """DP over values: table[j] = least weight reaching value j."""
+        total = self.total_value
+        cap = self.cap
+        inf = 1 << 62  # above any possible total weight
+        table = [inf] * (total + 1)
+        table[0] = 0
+        for w, v in self.items:
+            _relax_min(table, v, w)
+        return _largest_fitting(table, cap)
+
+    def _split(self):
+        """Meet in the middle for n <= 30."""
+        items = self.items
+        cap = self.cap
+        mid = len(items) // 2
+        left_sums = _subset_sums(items[:mid], cap)
+        right_sums = sorted(_subset_sums(items[mid:], cap))
+        # One pass over the sorted right sums: parallel weight list and
+        # running-best value list for the binary search below.
+        r_weights = []
+        r_best = []
+        top = -1
+        for w, v in right_sums:
+            r_weights.append(w)
+            if v > top:
+                top = v
+            r_best.append(top)
+        ans = 0
+        for w, v in left_sums:
+            i = bisect_right(r_weights, cap - w) - 1
+            if i >= 0:
+                s = v + r_best[i]
+                if s > ans:
+                    ans = s
+        return ans
+
+    def _frontier(self):
+        """Sparse Pareto-frontier DP. Fallback only; correct for any case."""
+        cap = self.cap
+        states = [(0, 0)]  # (weight, value), weight asc, value strictly asc
+        for w, v in self.items:
+            grown = [(sw + w, sv + v) for sw, sv in states if sw + w <= cap]
+            keep = []
+            top = -1
+            for sw, sv in _merge_sorted(states, grown):
+                if sv > top:
+                    top = sv
+                    keep.append((sw, sv))
+            states = keep
+        return states[-1][1] if states else 0
 
 
-# --------------------------------------------------------------------------
-# per-case dispatch
-# --------------------------------------------------------------------------
+def _subset_sums(part, cap):
+    """All (weight, value) subset sums of part with weight <= cap.
 
-def solve_case(items, W):
-    # Drop unusable items (too heavy) and worthless ones (value 0 can never
-    # improve an answer: any solution using one can drop it for free).
-    # Single pass: filter and accumulate the totals bound (4) needs.
-    usable = []
-    total_w = 0
-    total_v = 0
-    for w, v in items:
-        if w <= W and v > 0:
-            usable.append((w, v))
-            total_w += w
-            total_v += v
-    if not usable:
-        return 0
-    if total_w <= W:
-        return total_v  # bound (4): everything fits
-    n = len(usable)
-    if n <= 30:
-        # Meet in the middle costs ~2**(n/2); a dense DP costs
-        # n * min(W, total_v).  Take whichever estimate is smaller.
-        if (1 << (n // 2 + 1)) < n * (W if W < total_v else total_v):
-            return meet_in_middle(usable, W)
-    if W <= total_v:
-        # Bound (1) must hold here: if it failed, bound (2) holds and
-        # n * W <= n * total_v <= 2_000_000, contradiction.
-        return dp_weight(usable, W)
-    if n * total_v <= 2_000_000:
-        return dp_value(usable, total_v, W)
-    if n * W <= 2_000_000:
-        return dp_weight(usable, W)
-    return pareto_dp(usable, W)
+    The comprehension is fully built before the in-place extend, so the
+    doubling reads only the previous round's sums.
+    """
+    out = [(0, 0)]
+    for w, v in part:
+        out += [(sw + w, sv + v) for sw, sv in out if sw + w <= cap]
+    return out
 
 
-# --------------------------------------------------------------------------
-# batch driver
-# --------------------------------------------------------------------------
+def _largest_fitting(table, cap):
+    """Largest index j with table[j] <= cap (table is min-weight-per-value)."""
+    for j in range(len(table) - 1, -1, -1):
+        if table[j] <= cap:
+            return j
+    return 0
 
-def solve_batch(nums):
-    """nums: flat ints, T then per case N W and N (weight value) pairs."""
-    t = nums[0]
-    p = 1
-    out = []
+
+def _parse(data):
+    """Flat ints -> list of (items, capacity) cases."""
+    nums = iter(map(int, data.split()))
+    try:
+        t = next(nums)
+    except StopIteration:
+        return []
+    cases = []
     for _ in range(t):
-        n = nums[p]
-        W = nums[p + 1]
-        p += 2
-        items = []
-        for _ in range(n):
-            items.append((nums[p], nums[p + 1]))
-            p += 2
-        out.append(str(solve_case(items, W)))
-    return "\n".join(out) + "\n"
+        n = next(nums)
+        cap = next(nums)
+        items = [(next(nums), next(nums)) for _ in range(n)]
+        cases.append((items, cap))
+    return cases
+
+
+def _solve_text(data):
+    return "\n".join(
+        str(CaseSolver(items, cap).best()) for items, cap in _parse(data)
+    ) + "\n"
 
 
 def main():
     in_dir = os.environ.get("MAKEFUN_INPUT_DIR") or "/input"
     out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
-    in_path = None
-    case_id = None
-    try:
-        names = sorted(os.listdir(in_dir))
-    except OSError:
-        names = []
-    for name in names:
-        if name.endswith(".in"):
-            in_path = os.path.join(in_dir, name)
-            case_id = name[:-3]
-            break
-    if in_path is None:
+    ins = sorted(glob.glob(os.path.join(in_dir, "*.in")))
+    if not ins:
         # Dev fallback: batch on stdin, answers on stdout.
-        data = sys.stdin.buffer.read()
-        sys.stdout.write(solve_batch(list(map(int, data.split()))))
+        sys.stdout.write(_solve_text(sys.stdin.buffer.read()))
         return
-    with open(in_path, "rb") as f:
-        data = f.read()
-    answers = solve_batch(list(map(int, data.split())))
+    path = ins[0]
+    case_id = os.path.basename(path)[:-3]
+    with open(path, "rb") as f:
+        answers = _solve_text(f.read())
     os.makedirs(out_dir, exist_ok=True)
     with open(os.path.join(out_dir, case_id + ".out"), "w") as f:
         f.write(answers)
